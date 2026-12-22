@@ -203,6 +203,10 @@ def _post_process(agent_name: str, parsed: dict) -> dict:
     Cedar Policy handles authorization, Automated Reasoning validates
     against procurement rules. This adds lightweight deterministic checks.
     """
+    if agent_name == "invoice_matching":
+        from agents.invoice_matching_agent import check_invoice_match
+        return check_invoice_match(parsed)
+
     if agent_name == "requisition":
         total = float(parsed.get("total_amount", 0) or 0)
         risk = parsed.get("risk_level", "")
@@ -352,6 +356,10 @@ async def invoke(payload):
             parsed = json.loads(json_str.strip())
         except json.JSONDecodeError:
             parsed = {"raw_response": response_text, "confidence": 0.0}
+
+        # Check the recommendation before it reaches either run history or the caller.
+        if AGENT_NAME == "invoice_matching" and isinstance(parsed, dict):
+            parsed = _post_process(AGENT_NAME, parsed)
 
         # Standalone analysis is READ-ONLY — no auto_approve, no decisions.
         # Record in runs[] for history (visible in MR modal tree) but not as a decision.
