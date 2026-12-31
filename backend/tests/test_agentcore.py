@@ -6,6 +6,7 @@ Tests for the AgentCore Runtime entrypoint in agentcore_app.py.
 All tests mock external dependencies (boto3, data_provider, agent modules).
 """
 
+import asyncio
 import importlib
 import json
 import os
@@ -36,7 +37,7 @@ def _import_agentcore(**env_overrides):
 
     # Stub the runtime SDK so import does not fail without AWS credentials
     fake_runtime = types.ModuleType("bedrock_agentcore.runtime")
-    fake_runtime.BedrockAgentCoreApp = lambda: MagicMock()
+    fake_runtime.BedrockAgentCoreApp = lambda: types.SimpleNamespace(entrypoint=lambda fn: fn)
     sys.modules["bedrock_agentcore"] = types.ModuleType("bedrock_agentcore")
     sys.modules["bedrock_agentcore.runtime"] = fake_runtime
 
@@ -46,6 +47,9 @@ def _import_agentcore(**env_overrides):
         fake_strands.Agent = MagicMock
         fake_strands.tool = lambda fn: fn
         sys.modules["strands"] = fake_strands
+        # progress_hooks imports these even when the test uses a mock bridge.
+        sys.modules["strands.hooks"] = types.SimpleNamespace(HookProvider=object, HookRegistry=object)
+        sys.modules["strands.hooks.events"] = types.SimpleNamespace(BeforeToolCallEvent=object)
     if "strands.models" not in sys.modules:
         fake_models = types.ModuleType("strands.models")
         fake_models.BedrockModel = MagicMock
@@ -234,6 +238,88 @@ class TestPostProcess:
         assert result["risk_level"] == "HIGH"
         assert result["auto_approved"] is False
         assert result["recommendation"] == "ESCALATE"
+
+    @staticmethod
+    def _invoice(*lines, **changes):
+        return {
+            "match_result": "MATCHED", "three_way_match": True, "auto_approved": True,
+            "confidence": 0.95, "partial_invoice": False, "discrepancies": [],
+            "line_matches": [
+                {"material": material, "inv_qty": qty, "gr_qty": received,
+                 "inv_price": price, "po_price": 100, "qty_match": True,
+                 "price_match": True, "status": "MATCH"}
+                for material, qty, received, price in lines
+            ],
+            **changes,
+        }
+
+    @pytest.mark.parametrize("lines", [
+        [("A", 5, 5, 100), ("A", 5, 5, 100)],
+        [("A", 10, 5, 100), ("B", 10, 15, 100)],
+        [("A", 2, 2, 100), ("B", 4, 0, 100)],
+        [("A", 5, 10, 100), ("A", 5, 10, "103.01")],
+    ])
+    def test_contradictory_match_is_downgraded(self, ac, lines):
+        parsed = self._invoice(*lines, reasoning="All lines match.")
+        result = ac._post_process("invoice_matching", parsed)
+        assert result["match_result"] == "DISCREPANCY"
+        assert result["three_way_match"] is False
+        assert result["auto_approved"] is False
+        assert result["discrepancies"]
+        assert result["reasoning"] != "All lines match."
+        assert any(line["status"] == "MISMATCH" for line in result["line_matches"])
+        assert all(line["status"] == "MATCH" for line in parsed["line_matches"])
+
+    def test_split_invoice_at_price_limit_is_unchanged(self, ac):
+        parsed = self._invoice(("A", 0.1, 0.3, 103), ("A", 0.2, 0.3, 100))
+        expected = json.loads(json.dumps(parsed))
+        assert ac._post_process("invoice_matching", parsed) == expected
+
+    @pytest.mark.parametrize("changes", [
+        {"partial_invoice": True}, {"match_result": "ESCALATE"},
+        {"match_result": "DISCREPANCY"}, {"error": "lookup failed"},
+    ])
+    def test_existing_review_and_partial_invoice_rules_are_unchanged(self, ac, changes):
+        parsed = self._invoice(("A", 10, 5, 100), auto_approved=False, **changes)
+        expected = json.loads(json.dumps(parsed))
+        assert ac._post_process("invoice_matching", parsed) == expected
+
+    @pytest.mark.parametrize("qty", [None, "unknown", "NaN", "Infinity"])
+    def test_invalid_invoice_evidence_requires_review(self, ac, qty):
+        result = ac._post_process("invoice_matching", self._invoice(("A", qty, 5, 100)))
+        assert result["match_result"] == "ESCALATE"
+        assert not result["auto_approved"]
+
+    def test_conflicting_receipt_totals_require_review(self, ac):
+        parsed = self._invoice(("A", 1, 2, 100), ("A", 1, 3, 100))
+        result = ac._post_process("invoice_matching", parsed)
+        assert result["match_result"] == "ESCALATE"
+        assert not result["auto_approved"]
+
+    def test_standalone_run_returns_and_records_the_checked_match(self, ac, monkeypatch):
+        parsed = self._invoice(("A", 5, 5, 100), ("A", 5, 5, 100))
+        lifecycle = MagicMock()
+        lifecycle.is_agent_active.return_value = {"active": False}
+        lifecycle.add_run_entry.return_value = "run-1"
+        monkeypatch.setitem(sys.modules, "services.lifecycle", lifecycle)
+        monkeypatch.setattr(ac, "AGENT_NAME", "invoice_matching")
+        monkeypatch.setattr(ac, "_build_mcp_client", MagicMock())
+        monkeypatch.setattr(ac, "_build_code_interpreter", lambda _: None)
+        monkeypatch.setattr(ac, "Agent", MagicMock())
+        monkeypatch.setattr(ac, "BedrockModel", MagicMock())
+
+        async def collect():
+            return [json.loads(event) async for event in ac.invoke({"document_id": "inv-1"})]
+
+        with patch("utils.progress_hooks.ProgressBridge") as bridge:
+            bridge.return_value.run.return_value.__aiter__.return_value = []
+            bridge.return_value.result = json.dumps(parsed)
+            events = asyncio.run(collect())
+
+        assert events[-1]["result"]["match_result"] == "DISCREPANCY"
+        recorded = lifecycle.update_run_entry.call_args.kwargs
+        assert recorded["recommendation"] == "DISCREPANCY"
+        assert recorded["result"] == events[-1]["result"]
 
     def test_non_requisition_passthrough(self, ac):
         parsed = {"match_result": "MATCHED", "confidence": 0.95}

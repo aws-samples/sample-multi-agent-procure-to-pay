@@ -19,10 +19,81 @@ Decision boundaries:
 
 import json
 import logging
+from decimal import Decimal, DecimalException
 
 logger = logging.getLogger("p2p.agents.invoice_matching")
 
 SYSTEM_PROMPT = None  # Built dynamically with configurable rules
+
+
+def _number(value) -> Decimal:
+    number = Decimal(str(value))
+    if not number.is_finite() or number < 0:
+        raise ValueError("Invalid quantity or price")
+    return number
+
+
+def check_invoice_match(result: dict) -> dict:
+    """Only downgrade full matches contradicted by their reported line evidence.
+
+    Rules 1.2 and 1.3 of config/procurement_policy.md apply per material.
+    Partial invoices have a separate acceptance rule (1.5).
+    """
+    if (result.get("match_result") != "MATCHED" or result.get("error")
+            or result.get("partial_invoice") is True or "line_matches" not in result):
+        return result
+
+    lines = result["line_matches"]
+    checked_lines = []
+    billed, received = {}, {}
+    issues = []
+    verdict = "DISCREPANCY"
+    try:
+        if not isinstance(lines, list) or not lines:
+            raise ValueError("Missing line evidence")
+        for line in lines:
+            material = line["material"]
+            if not isinstance(material, str) or not material.strip():
+                raise ValueError("Missing material")
+            material = material.strip()
+            # gr_qty is the total across all receipts for this material.
+            qty = _number(line["gr_qty"])
+            if received.setdefault(material, qty) != qty:
+                raise ValueError("Conflicting receipt totals")
+            billed[material] = billed.get(material, Decimal(0)) + _number(line["inv_qty"])
+            checked_line = dict(line)
+            if _number(line["inv_price"]) > _number(line["po_price"]) * Decimal("1.03"):
+                issues.append(f"{material} exceeds the PO unit price by more than 3%.")
+                checked_line.update(price_match=False, status="MISMATCH")
+            checked_lines.append(checked_line)
+        for material, qty in billed.items():
+            if qty != received[material]:
+                issues.append(f"{material} has {qty} invoiced and {received[material]} received.")
+        for line in checked_lines:
+            material = line["material"].strip()
+            if billed[material] != received[material]:
+                line.update(qty_match=False, status="MISMATCH")
+    except (DecimalException, KeyError, TypeError, ValueError):
+        checked_lines = lines
+        verdict = "ESCALATE"
+        issues = ["Invoice line evidence is missing, invalid or inconsistent."]
+
+    if not issues:
+        return result
+
+    existing = result.get("discrepancies")
+    checked = {
+        **result,
+        "match_result": verdict,
+        "line_matches": checked_lines,
+        "three_way_match": False,
+        "auto_approved": False,
+        "reasoning": " ".join(issues),
+        "discrepancies": (existing if isinstance(existing, list) else []) + issues,
+    }
+    if "recommendation" in checked:
+        checked["recommendation"] = verdict
+    return checked
 
 
 def _build_system_prompt() -> str:
@@ -64,7 +135,8 @@ Key capabilities: retrieve invoices, purchase orders, goods receipts, and suppli
 
    For each invoice line item:
    a. Find the matching PO line (same item_id)
-   b. Find the total received quantity (sum across all GRs)
+   b. Report gr_qty as the total received for this material across all GRs.
+      If a material repeats, compare the sum of its invoice quantities with this total once.
    c. Compare: invoice qty vs PO qty vs GR qty
    d. Compare: invoice price vs PO price
    e. Calculate variance_pct = (inv_price - po_price) / po_price × 100
